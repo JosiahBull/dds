@@ -15,7 +15,7 @@ fn main() {
         exit(0);
     }
 
-    println!("Are you sure you want to overwrite {}? (y/n)", &opt.output);
+    println!("Are you sure you want to overwrite {}? (y/n)", opt.output);
     let mut input = String::new();
     std::io::stdin().read_line(&mut input).unwrap();
     if input.trim() != "y" {
