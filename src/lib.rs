@@ -14,8 +14,8 @@ const BLOCK_SIZE: usize = 1024 * 5;
 const MIN_BLOCK_SIZE: usize = 512;
 
 const_assert!(BLOCK_SIZE >= MIN_BLOCK_SIZE);
-const_assert!(BLOCK_SIZE % MIN_BLOCK_SIZE == 0);
-const_assert!(BLOCK_SIZE % 2 == 0);
+const_assert!(BLOCK_SIZE.is_multiple_of(MIN_BLOCK_SIZE));
+const_assert!(BLOCK_SIZE.is_multiple_of(2));
 const_assert!(BLOCK_SIZE < 1024 * 1024 * 1024);
 
 #[derive(Parser, Debug)]

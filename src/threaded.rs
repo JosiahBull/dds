@@ -49,7 +49,7 @@ fn reader(cfg: &Dds, write_q: SyncSender<WriteJob>, pb: ProgressBar) {
         // read from the input and output into the buffer
         let i_bytes_read = {
             loop {
-                match i_file.read(&mut *i_buffer) {
+                match i_file.read(&mut i_buffer) {
                     Ok(n) => break n,
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => panic!("Error reading from input file: {}", e),
@@ -112,7 +112,7 @@ fn writer(cfg: &Dds, write_q: Receiver<WriteJob>, pb: MultiProgress) {
         pb.println(format!(
             "Wrote {} bytes at offset [{}]",
             job.data.len(),
-            &job.offset
+            job.offset
         ))
         .unwrap();
 

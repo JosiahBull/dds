@@ -42,7 +42,7 @@ fn __controller(cfg: Dds) {
         // read from the input and output into the buffer
         let i_bytes_read = {
             loop {
-                match i_file.read(&mut *i_buffer) {
+                match i_file.read(&mut i_buffer) {
                     Ok(n) => break n,
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
                         println!("Interrupted");
