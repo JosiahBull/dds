@@ -1,11 +1,14 @@
 use std::{
-    io::{Read, Seek, SeekFrom, Write},
+    fmt,
+    fs::{File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
     ops::Range,
-    path::Path,
-    process::exit,
+    path::{Path, PathBuf},
 };
 
-use crate::Dds;
+use indicatif::{ProgressBar, ProgressState, ProgressStyle};
+
+use crate::{error::DdsError, Dds, BLOCK_SIZE, MIN_BLOCK_SIZE};
 
 #[derive(Debug)]
 struct Block {
@@ -94,6 +97,17 @@ impl WriteJob {
         Ok(written)
     }
 
+    pub(crate) fn write_output(
+        self,
+        file: &mut (impl Seek + Read + Write),
+        path: &str,
+    ) -> Result<usize, DdsError> {
+        self.write(file).map_err(|source| DdsError::WriteOutput {
+            path: path.into(),
+            source,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.blocks.len()
     }
@@ -103,23 +117,141 @@ impl WriteJob {
     }
 }
 
-pub fn validate_paths(cfg: &Dds) {
-    // check if the input file exists
-    if !Path::new(&cfg.input).exists() {
-        eprintln!("Input file does not exist");
-        exit(1);
+pub fn validate_paths(cfg: &Dds) -> Result<(), DdsError> {
+    let exists = |path: &str| {
+        Path::new(path)
+            .try_exists()
+            .map_err(|source| DdsError::Metadata {
+                path: path.into(),
+                source,
+            })
+    };
+    if !exists(&cfg.input)? {
+        return Err(DdsError::MissingInput(PathBuf::from(&cfg.input)));
     }
+    if !exists(&cfg.output)? {
+        return Err(DdsError::MissingOutput(PathBuf::from(&cfg.output)));
+    }
+    Ok(())
+}
 
-    // check if the output file exists
-    if !Path::new(&cfg.output).exists() {
-        eprintln!("Output file does not exist");
-        exit(1);
+pub(crate) fn open_output(path: &str, options: &OpenOptions) -> Result<File, DdsError> {
+    options.open(path).map_err(|source| DdsError::OpenOutput {
+        path: path.into(),
+        source,
+    })
+}
+
+pub(crate) fn progress_bar() -> Result<ProgressBar, DdsError> {
+    let style = ProgressStyle::with_template(
+        "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({eta})",
+    )
+    .map_err(DdsError::ProgressTemplate)?
+    .with_key("eta", |state: &ProgressState, w: &mut dyn fmt::Write| {
+        // The progress tracker callback cannot return a formatting error.
+        let _ = write!(w, "{:.1}s", state.eta().as_secs_f64());
+    })
+    .progress_chars("#>-");
+    Ok(ProgressBar::new(0).with_style(style))
+}
+
+pub(crate) fn finish_progress(pb: &ProgressBar, result: &Result<(), DdsError>) {
+    if result.is_ok() {
+        pb.finish_with_message("Complete");
+    } else {
+        pb.abandon();
+    }
+}
+
+pub(crate) fn worker_result(
+    worker: &'static str,
+    result: std::thread::Result<Result<(), DdsError>>,
+) -> Result<(), DdsError> {
+    result.map_err(|_| DdsError::ThreadPanicked { worker })?
+}
+
+fn read_block(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+// Both modes compare the same blocks. Single mode writes through the current
+// output handle, while threaded mode sends each job to the writer.
+pub(crate) fn compare_blocks(
+    cfg: &Dds,
+    mut output: File,
+    pb: &ProgressBar,
+    mut submit: impl FnMut(WriteJob, &mut File) -> Result<(), DdsError>,
+) -> Result<(), DdsError> {
+    let mut input = File::open(&cfg.input).map_err(|source| DdsError::OpenInput {
+        path: PathBuf::from(&cfg.input),
+        source,
+    })?;
+    let metadata = input.metadata().map_err(|source| DdsError::Metadata {
+        path: PathBuf::from(&cfg.input),
+        source,
+    })?;
+    pb.set_length(metadata.len());
+
+    let mut offset = 0;
+    let mut o_buffer = [0; BLOCK_SIZE];
+    loop {
+        let mut i_buffer = vec![0; BLOCK_SIZE];
+        let n = read_block(&mut input, &mut i_buffer).map_err(|source| DdsError::ReadInput {
+            path: PathBuf::from(&cfg.input),
+            source,
+        })?;
+        if n == 0 {
+            return Ok(());
+        }
+
+        // read_exact retries interrupted reads and reports premature output EOF.
+        output
+            .read_exact(&mut o_buffer[..n])
+            .map_err(|source| DdsError::ReadOutput {
+                path: PathBuf::from(&cfg.output),
+                source,
+            })?;
+        if i_buffer[..n] != o_buffer[..n] {
+            let job = WriteJob::break_into_blocks(i_buffer, &o_buffer, n, offset, MIN_BLOCK_SIZE);
+            submit(job, &mut output)?;
+        }
+        offset += n;
+        pb.set_position(offset as u64);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::io::{self, Cursor, Read};
+
+    #[test]
+    fn read_block_retries_interruptions_and_preserves_short_reads() {
+        struct InterruptedOnce(bool);
+        impl Read for InterruptedOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                buf[0] = 42;
+                Ok(1)
+            }
+        }
+
+        let mut buf = [0; 3];
+        let n = super::read_block(&mut InterruptedOnce(false), &mut buf).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(buf, [42; 3]);
+    }
 
     #[test]
     fn test_break_into_blocks() {

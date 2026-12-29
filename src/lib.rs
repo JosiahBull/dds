@@ -1,9 +1,11 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 #[macro_use]
 extern crate static_assertions;
 
 use clap::{Command, Parser, ValueHint};
-use clap_complete::{generate, Generator, Shell};
-use std::io::stdout;
+use clap_complete::{Generator, Shell};
+use std::io;
 
 pub mod error;
 pub mod single;
@@ -33,8 +35,10 @@ pub struct Dds {
     pub generate: Option<Shell>,
 }
 
-pub fn print_completions<G: Generator>(gen: G, cmd: &mut Command) {
-    generate(gen, cmd, cmd.get_name().to_string(), &mut stdout());
+pub fn print_completions<G: Generator>(gen: G, cmd: &mut Command) -> io::Result<()> {
+    cmd.set_bin_name(cmd.get_name().to_string());
+    cmd.build();
+    gen.try_generate(cmd, &mut io::stdout())
 }
 
 #[cfg(test)]
