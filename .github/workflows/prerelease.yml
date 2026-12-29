@@ -1,39 +1,62 @@
-name: "Pre Release"
+name: Pre Release
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   pre-release:
-    name: "Pre Release"
-    runs-on: "ubuntu-20.04"
-
+    name: Pre Release
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v2
-
-      # remove glibc
-      - name: Install correct glibc version
-        run: |
-          sudo apt-get install -y libc6 libc6-dev
-
-      # glibc min version increased with 1.64.0
-      - name: Install specific rust version
-        run: |
-          rustup install 1.63.0
-
-      - name: Build Project
-        run: RUSTFLAGS='-C target-feature=+crt-static' cargo +1.63.0 build --release --target x86_64-unknown-linux-gnu
-
-      - uses: "marvinpinto/action-automatic-releases@latest"
+      - uses: actions/checkout@v6
         with:
-          repo_token: "${{ secrets.GITHUB_TOKEN }}"
-          prerelease: true
-          automatic_release_tag: "dev"
-          title: "Dev Build"
-          files: |
-            license
-            readme.md
-            target/release/dds
+          persist-credentials: false
+      - name: Build static Linux executable
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo +stable build --locked --release --target x86_64-unknown-linux-gnu
+          cp target/x86_64-unknown-linux-gnu/release/dds dds
+          ./dds --help
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
+        with:
+          name: dev-build
+          path: |
+            LICENSE
+            README.md
+            dds
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: pre-release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dev-build
+      - name: Update the rolling development prerelease
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A slower run for an older commit must not roll back the dev build.
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            exit 0
+          fi
+          if gh release view dev >/dev/null 2>&1; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/dev" -f sha="$GITHUB_SHA" -F force=true
+            gh release upload dev LICENSE README.md dds --clobber
+          else
+            gh release create dev --target "$GITHUB_SHA" --prerelease --title "Dev Build" --notes "Development build of main." LICENSE README.md dds
+          fi
