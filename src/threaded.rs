@@ -1,151 +1,84 @@
 use std::{
-    fmt::Write,
     fs::OpenOptions,
-    io::Read,
-    sync::mpsc::{Receiver, SyncSender},
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread,
     time::Instant,
 };
 
-use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar};
 
 use crate::{
     error::DdsError,
-    utils::{validate_paths, WriteJob},
-    Dds, BLOCK_SIZE, MIN_BLOCK_SIZE,
+    utils::{
+        compare_blocks, finish_progress, open_output, progress_bar, validate_paths, worker_result,
+        WriteJob,
+    },
+    Dds, BLOCK_SIZE,
 };
 
-fn reader(cfg: &Dds, write_q: SyncSender<WriteJob>, pb: ProgressBar) {
-    // open the input and output files
-    let mut i_file = OpenOptions::new()
-        .read(true)
-        .write(false)
-        .create(false)
-        .open(&cfg.input)
-        .unwrap();
-
-    let mut o_file = OpenOptions::new()
-        .read(true)
-        .write(false)
-        .create(false)
-        .open(&cfg.output)
-        .unwrap();
-
-    // get the size of the file
-    let i_file_size = i_file.metadata().unwrap().len();
-
-    pb.set_length(i_file_size);
-    pb.set_position(0);
-    pb.set_style(ProgressStyle::with_template("{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({eta})")
-        .unwrap()
-        .with_key("eta", |state: &ProgressState, w: &mut dyn Write| write!(w, "{:.1}s", state.eta().as_secs_f64()).unwrap())
-        .progress_chars("#>-"));
-
-    let mut read_blocks = 0;
-    let mut o_buffer = [0u8; BLOCK_SIZE];
-    loop {
-        // allocate buffers on the heap
-        let mut i_buffer = vec![0u8; BLOCK_SIZE];
-
-        // read from the input and output into the buffer
-        let i_bytes_read = {
-            loop {
-                match i_file.read(&mut i_buffer) {
-                    Ok(n) => break n,
-                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => panic!("Error reading from input file: {}", e),
-                }
-            }
-        };
-        let o_bytes_read = {
-            loop {
-                match o_file.read(&mut o_buffer) {
-                    Ok(n) => break n,
-                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => panic!("Error reading from output file: {}", e),
-                }
-            }
-        };
-
-        // if we read 0 bytes, we're done
-        if i_bytes_read == 0 || o_bytes_read == 0 {
-            break;
-        }
-
-        if i_buffer != o_buffer {
-            let job = WriteJob::break_into_blocks(
-                i_buffer,
-                &o_buffer,
-                i_bytes_read,
-                read_blocks * BLOCK_SIZE,
-                MIN_BLOCK_SIZE,
-            );
-            debug_assert!(!job.is_empty());
-            write_q.send(job).unwrap();
-        }
-
-        pb.set_position(((read_blocks + 1) * BLOCK_SIZE) as u64);
-        read_blocks += 1;
-    }
-    pb.finish_with_message("Complete");
+fn reader(cfg: &Dds, write_q: SyncSender<WriteJob>, pb: &ProgressBar) -> Result<(), DdsError> {
+    let output = open_output(&cfg.output, OpenOptions::new().read(true))?;
+    compare_blocks(cfg, output, pb, |job, _| {
+        write_q.send(job).map_err(|_| DdsError::ChannelClosed)
+    })
 }
 
-fn writer(cfg: &Dds, write_q: Receiver<WriteJob>, pb: MultiProgress) {
-    // open the output file
-    let mut o_file = OpenOptions::new()
-        .read(false)
-        .write(true)
-        .create(false)
-        .open(&cfg.output)
-        .unwrap();
-
+fn writer(cfg: &Dds, write_q: Receiver<WriteJob>, pb: &MultiProgress) -> Result<(), DdsError> {
+    let mut output = open_output(&cfg.output, OpenOptions::new().write(true))?;
     let mut average = 0;
     let mut samples = 0;
 
-    // loop until the write queue is empty
-    let mut start = std::time::Instant::now();
-    while let Ok(job) = write_q.recv() {
+    // The reader drops the only sender when it finishes. Drain any queued jobs.
+    let mut start = Instant::now();
+    for job in write_q {
         samples += 1;
 
         average -= average / samples;
         average += (Instant::now() - start).as_nanos() as u64 / samples;
 
-        pb.println(format!(
-            "Wrote {} bytes at offset [{}]",
-            job.data.len(),
-            job.offset
-        ))
-        .unwrap();
+        let offset = job.offset;
+        let written = job.write_output(&mut output, &cfg.output)?;
+        pb.println(format!("Wrote {written} bytes at offset [{offset}]"))
+            .map_err(DdsError::TerminalOutput)?;
 
-        job.write(&mut o_file).unwrap();
-
-        // start timer
         start = Instant::now();
     }
+    Ok(())
 }
 
 pub fn controller(cfg: Dds) -> Result<(), DdsError> {
-    validate_paths(&cfg);
+    validate_paths(&cfg)?;
 
     let m_pb = MultiProgress::new();
+    let pb = m_pb.add(progress_bar()?);
+    let result = thread::scope(|scope| {
+        let (write_q_tx, write_q_rx) = mpsc::sync_channel(100);
 
-    // create a scoped thread
-    std::thread::scope(|scope| {
-        let (write_q_tx, write_q_rx) = std::sync::mpsc::sync_channel(100);
+        // Start the writer first. A failed reader spawn drops the sender,
+        // letting the writer finish even when there is no reader to join.
+        let writer_thread = thread::Builder::new()
+            .name("writer".to_string())
+            .spawn_scoped(scope, || writer(&cfg, write_q_rx, &m_pb))
+            .map_err(|source| DdsError::ThreadSpawn {
+                worker: "writer",
+                source,
+            })?;
+        let reader_thread = thread::Builder::new()
+            .stack_size(BLOCK_SIZE + 1024 * 1024)
+            .name("reader".to_string())
+            .spawn_scoped(scope, || reader(&cfg, write_q_tx, &pb))
+            .map_err(|source| DdsError::ThreadSpawn {
+                worker: "reader",
+                source,
+            });
 
-        let stack_size = BLOCK_SIZE + 1024 * 1024;
-        let pb = m_pb.add(ProgressBar::new(0));
-        let reader_thread = std::thread::Builder::new()
-            .stack_size(stack_size)
-            .name("reader_thread".to_string())
-            .spawn_scoped(scope, || reader(&cfg, write_q_tx, pb))
-            .unwrap();
-
-        let writer_thread = scope.spawn(|| writer(&cfg, write_q_rx, m_pb));
-
-        // wait for the threads to finish
-        reader_thread.join().unwrap();
-        writer_thread.join().unwrap();
+        // Join both before propagating errors. A writer failure can also
+        // cause the reader's send to fail, so prefer the writer's cause.
+        let reader_result = reader_thread.and_then(|handle| worker_result("reader", handle.join()));
+        let writer_result = worker_result("writer", writer_thread.join());
+        writer_result.and(reader_result)
     });
 
-    Ok(())
+    finish_progress(&pb, &result);
+    result
 }
